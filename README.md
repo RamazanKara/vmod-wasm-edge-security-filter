@@ -9,6 +9,15 @@ configuration fails closed, rollout can happen in report-only mode, auth
 callouts have explicit policy, rate-limit state is bounded, and trusted request
 metadata must come from VCL or another trusted ingress layer.
 
+## What To Read First
+
+- If you want to deploy it, start with [Minimal Varnish Integration](#minimal-varnish-integration)
+  and then copy from [config/production.example.json](config/production.example.json).
+- If you want to understand the policy model, read
+  [Configuration](#configuration) and [Policy Order](#policy-order).
+- If you are evaluating safety, read [Production Notes](#production-notes) and
+  [Auth Semantics](#auth-semantics).
+
 ## Features
 
 - Enforce or report-only mode
@@ -35,6 +44,23 @@ GitHub releases publish:
 ## Demo
 
 [Watch the v1.1.0 smoke demo](docs/demo.mp4).
+
+The demo shows the release checks that matter for this module: Rust tests,
+clippy, Wasm release build, and the Varnish/vmod-wasm smoke test.
+
+## Quick Start
+
+Download `edge_security_filter.wasm` from a GitHub release and place it where
+Varnish can read it:
+
+```text
+/etc/varnish/wasm/edge_security_filter.wasm
+```
+
+Then load it from `vcl_init`, pass request policy in `vcl_recv`, and pass
+response-header policy in `vcl_deliver`. The request and response calls are
+separate vmod-wasm lifecycles, so response header configuration must be supplied
+to `proxy_wasm_on_response_configured(...)`.
 
 ## Build
 
@@ -71,6 +97,7 @@ varnishtest \
 
 ```vcl
 import wasm;
+import std;
 
 sub vcl_init {
     wasm.load("edge", "/etc/varnish/wasm/edge_security_filter.wasm");
@@ -89,7 +116,7 @@ sub vcl_recv {
     );
 
     if (req.http.X-Wasm-Action != "0") {
-        return (synth(403, "Blocked"));
+        return (synth(std.integer(req.http.X-Wasm-Action, 403), "Blocked"));
     }
 }
 
@@ -183,6 +210,23 @@ fields are rejected.
   }
 }
 ```
+
+## Policy Order
+
+Request policy runs in this order:
+
+1. Config validation state
+2. Access policy for method, path, and trusted client IP
+3. Bot pattern checks
+4. Geo blocking
+5. Rate limiting
+6. Route-aware auth
+7. Request enrichment
+8. Request body size check when the host delivers a cached body
+
+In `report_only` mode, would-block decisions append their reason to
+`X-Edge-Security-Report` and the request continues. Invalid configuration still
+fails closed.
 
 ## Enforcement Modes
 

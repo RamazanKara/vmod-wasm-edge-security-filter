@@ -1,0 +1,48 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build
+        run: cargo build --release --target wasm32-unknown-unknown
+      - name: Package
+        run: |
+          set -eux
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p "dist/vmod-wasm-edge-security-filter-v${version}"
+          cp target/wasm32-unknown-unknown/release/vmod_wasm_edge_security_filter.wasm \
+            "dist/edge_security_filter.wasm"
+          cp dist/edge_security_filter.wasm \
+            "dist/vmod-wasm-edge-security-filter-v${version}/edge_security_filter.wasm"
+          cp README.md LICENSE CHANGELOG.md "dist/vmod-wasm-edge-security-filter-v${version}/"
+          cp -R config examples "dist/vmod-wasm-edge-security-filter-v${version}/"
+          tar -C dist -czf "dist/vmod-wasm-edge-security-filter-v${version}.tar.gz" \
+            "vmod-wasm-edge-security-filter-v${version}"
+          cd dist
+          sha256sum edge_security_filter.wasm \
+            "vmod-wasm-edge-security-filter-v${version}.tar.gz" > SHA256SUMS
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" \
+            --title "vmod-wasm Edge Security Filter v${version}" \
+            --notes-file CHANGELOG.md \
+            dist/edge_security_filter.wasm \
+            "dist/vmod-wasm-edge-security-filter-v${version}.tar.gz" \
+            dist/SHA256SUMS
+

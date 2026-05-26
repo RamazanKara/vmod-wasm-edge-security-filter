@@ -1,0 +1,75 @@
+varnishtest "edge-security-filter: vmod-wasm smoke"
+
+server s1 -repeat 4 {
+    rxreq
+    expect req.http.X-Request-ID != <undef>
+    txresp -status 200 -body "OK"
+} -start
+
+varnish v1 -arg "-p thread_pool_stack=262144" -vcl+backend {
+    import wasm from "${vmod_wasm}";
+
+    sub vcl_init {
+        wasm.load("edge", "${edge_filter}");
+    }
+
+    sub vcl_recv {
+        if (req.http.X-Test-IP) {
+            set req.http.X-Edge-Client-IP = req.http.X-Test-IP;
+        } else {
+            set req.http.X-Edge-Client-IP = "10.0.0.1";
+        }
+
+        set req.http.X-Wasm-Action =
+            wasm.proxy_wasm_on_request_configured("edge", "",
+                {"{"bot":{"enabled":true,"patterns":["BadBot"]},"rate_limit":{"enabled":true,"max_requests":2,"window_seconds":60},"headers":{"enabled":true}}"});
+
+        if (req.http.X-Wasm-Action == "403") {
+            return (synth(403, "Blocked"));
+        }
+        if (req.http.X-Wasm-Action == "429") {
+            return (synth(429, "Rate Limited"));
+        }
+        if (req.http.X-Wasm-Action != "0") {
+            return (synth(500, "Unexpected Wasm Action"));
+        }
+    }
+
+    sub vcl_deliver {
+        set resp.http.X-Wasm-Edge =
+            wasm.proxy_wasm_on_response("edge");
+    }
+} -start
+
+client c1 {
+    txreq -url "/" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.1"
+    rxresp
+    expect resp.status == 200
+    expect resp.http.X-Content-Type-Options == "nosniff"
+    expect resp.http.X-Wasm-Edge == "0"
+} -run
+
+client c2 {
+    txreq -url "/" -hdr "User-Agent: BadBot" -hdr "X-Test-IP: 10.0.0.1"
+    rxresp
+    expect resp.status == 403
+} -run
+
+client c3 {
+    txreq -url "/1" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.2"
+    rxresp
+    expect resp.status == 200
+} -run
+
+client c4 {
+    txreq -url "/2" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.2"
+    rxresp
+    expect resp.status == 200
+} -run
+
+client c5 {
+    txreq -url "/3" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.2"
+    rxresp
+    expect resp.status == 429
+} -run
+

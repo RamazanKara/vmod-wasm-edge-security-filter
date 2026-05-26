@@ -1,0 +1,37 @@
+{
+  "bot": {
+    "enabled": true,
+    "patterns": ["BadBot", "Scraper"],
+    "case_sensitive": false,
+    "log_matched_values": false
+  },
+  "rate_limit": {
+    "enabled": true,
+    "max_requests": 100,
+    "window_seconds": 60,
+    "bucket_slots": 4,
+    "client_ip_header": "X-Edge-Client-IP",
+    "missing_identity": "deny",
+    "failure_mode": "closed"
+  },
+  "geo": {
+    "enabled": false,
+    "country_header": "X-Edge-Country-Code",
+    "blocked_countries": []
+  },
+  "auth": {
+    "enabled": false,
+    "required": false,
+    "service": "",
+    "path": "/validate",
+    "token_header": "Authorization",
+    "timeout_ms": 5000,
+    "failure_mode": "closed"
+  },
+  "headers": {
+    "enabled": true,
+    "request_id_header": "X-Request-ID",
+    "set_security_headers": true
+  }
+}
+

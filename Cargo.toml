@@ -1,0 +1,26 @@
+[package]
+name = "vmod-wasm-edge-security-filter"
+version = "1.0.0"
+edition = "2021"
+description = "Production edge security filter for vmod-wasm and Proxy-Wasm hosts"
+license = "BSD-2-Clause"
+repository = "https://github.com/RamazanKara/vmod-wasm-edge-security-filter"
+readme = "README.md"
+keywords = ["proxy-wasm", "varnish", "security", "wasm", "edge"]
+categories = ["wasm", "web-programming"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+proxy-wasm = "0.2"
+serde = { version = "1", default-features = false, features = ["derive"] }
+serde-json-wasm = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "debuginfo"
+panic = "abort"
+codegen-units = 1
+

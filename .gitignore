@@ -1,0 +1,8 @@
+target/
+dist/
+*.wasm
+*.tar.gz
+*.zip
+*.log
+.DS_Store
+

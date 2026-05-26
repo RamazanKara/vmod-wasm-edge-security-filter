@@ -1,9 +1,21 @@
 {
+  "mode": "enforce",
+  "access": {
+    "enabled": true,
+    "client_ip_header": "X-Edge-Client-IP",
+    "allowed_methods": ["GET", "HEAD", "POST"],
+    "blocked_methods": [],
+    "allowed_path_prefixes": [],
+    "blocked_path_prefixes": ["/internal"],
+    "allowed_ip_cidrs": [],
+    "blocked_ip_cidrs": []
+  },
   "bot": {
     "enabled": true,
     "patterns": ["BadBot", "Scraper"],
     "case_sensitive": false,
-    "log_matched_values": false
+    "log_matched_values": false,
+    "exempt_path_prefixes": ["/health"]
   },
   "rate_limit": {
     "enabled": true,
@@ -12,12 +24,15 @@
     "bucket_slots": 4,
     "client_ip_header": "X-Edge-Client-IP",
     "missing_identity": "deny",
-    "failure_mode": "closed"
+    "failure_mode": "closed",
+    "key_prefix": "edge",
+    "exempt_path_prefixes": ["/assets", "/health"]
   },
   "geo": {
     "enabled": false,
     "country_header": "X-Edge-Country-Code",
-    "blocked_countries": []
+    "blocked_countries": [],
+    "missing_country": "allow"
   },
   "auth": {
     "enabled": false,
@@ -26,12 +41,30 @@
     "path": "/validate",
     "token_header": "Authorization",
     "timeout_ms": 5000,
-    "failure_mode": "closed"
+    "failure_mode": "closed",
+    "required_path_prefixes": ["/account", "/checkout"],
+    "exempt_path_prefixes": ["/public", "/health"]
+  },
+  "body": {
+    "enabled": true,
+    "max_request_bytes": 1048576
   },
   "headers": {
     "enabled": true,
     "request_id_header": "X-Request-ID",
-    "set_security_headers": true
+    "set_security_headers": true,
+    "remove_server_header": false,
+    "content_type_options": "nosniff",
+    "frame_options": "DENY",
+    "referrer_policy": "no-referrer",
+    "permissions_policy": "geolocation=()",
+    "strict_transport_security": "",
+    "content_security_policy": "",
+    "custom_response_headers": [
+      {
+        "name": "X-Edge-Security-Filter",
+        "value": "vmod-wasm"
+      }
+    ]
   }
 }
-

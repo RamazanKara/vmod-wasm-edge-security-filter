@@ -34,9 +34,25 @@ sub vcl_recv {
         "edge",
         "",
         {"{
+          "access":{
+            "enabled":true,
+            "allowed_methods":["GET","HEAD","POST"],
+            "blocked_path_prefixes":["/internal"]
+          },
           "rate_limit":{"enabled":true,"max_requests":100,"window_seconds":60},
-          "bot":{"enabled":true,"patterns":["BadBot","Scraper"]},
-          "headers":{"enabled":true}
+          "bot":{"enabled":true,"patterns":["BadBot","Scraper"],"exempt_path_prefixes":["/health"]},
+          "auth":{
+            "enabled":false,
+            "required":false,
+            "service":"",
+            "required_path_prefixes":["/account"]
+          },
+          "body":{"enabled":true,"max_request_bytes":1048576},
+          "headers":{
+            "enabled":true,
+            "permissions_policy":"geolocation=()",
+            "remove_server_header":false
+          }
         }"}
     );
 
@@ -46,5 +62,15 @@ sub vcl_recv {
 }
 
 sub vcl_deliver {
-    set resp.http.X-Wasm-Edge = wasm.proxy_wasm_on_response("edge");
+    set resp.http.X-Wasm-Edge = wasm.proxy_wasm_on_response_configured(
+        "edge",
+        "",
+        {"{
+          "headers":{
+            "enabled":true,
+            "permissions_policy":"geolocation=()",
+            "remove_server_header":false
+          }
+        }"}
+    );
 }

@@ -1,6 +1,6 @@
 varnishtest "edge-security-filter: vmod-wasm smoke"
 
-server s1 -repeat 4 {
+server s1 -repeat 5 {
     rxreq
     expect req.http.X-Request-ID != <undef>
     txresp -status 200 -body "OK"
@@ -20,12 +20,21 @@ varnish v1 -arg "-p thread_pool_stack=262144" -vcl+backend {
             set req.http.X-Edge-Client-IP = "10.0.0.1";
         }
 
-        set req.http.X-Wasm-Action =
-            wasm.proxy_wasm_on_request_configured("edge", "",
-                {"{"bot":{"enabled":true,"patterns":["BadBot"]},"rate_limit":{"enabled":true,"max_requests":2,"window_seconds":60},"headers":{"enabled":true}}"});
+        if (req.url == "/report") {
+            set req.http.X-Wasm-Action =
+                wasm.proxy_wasm_on_request_configured("edge", "",
+                    {"{"mode":"report_only","bot":{"enabled":true,"patterns":["BadBot"]},"headers":{"enabled":true}}"});
+        } else {
+            set req.http.X-Wasm-Action =
+                wasm.proxy_wasm_on_request_configured("edge", "",
+                    {"{"access":{"enabled":true,"blocked_path_prefixes":["/deny"]},"bot":{"enabled":true,"patterns":["BadBot"]},"rate_limit":{"enabled":true,"max_requests":2,"window_seconds":60,"exempt_path_prefixes":["/health"]},"auth":{"enabled":true,"required":false,"service":"auth.internal:8080","required_path_prefixes":["/private"]},"headers":{"enabled":true,"permissions_policy":"geolocation=()","remove_server_header":false}}"});
+        }
 
         if (req.http.X-Wasm-Action == "403") {
             return (synth(403, "Blocked"));
+        }
+        if (req.http.X-Wasm-Action == "401") {
+            return (synth(401, "Auth Required"));
         }
         if (req.http.X-Wasm-Action == "429") {
             return (synth(429, "Rate Limited"));
@@ -37,7 +46,8 @@ varnish v1 -arg "-p thread_pool_stack=262144" -vcl+backend {
 
     sub vcl_deliver {
         set resp.http.X-Wasm-Edge =
-            wasm.proxy_wasm_on_response("edge");
+            wasm.proxy_wasm_on_response_configured("edge", "",
+                {"{"headers":{"enabled":true,"permissions_policy":"geolocation=()","remove_server_header":false}}"});
     }
 } -start
 
@@ -46,6 +56,7 @@ client c1 {
     rxresp
     expect resp.status == 200
     expect resp.http.X-Content-Type-Options == "nosniff"
+    expect resp.http.Permissions-Policy == "geolocation=()"
     expect resp.http.X-Wasm-Edge == "0"
 } -run
 
@@ -73,3 +84,26 @@ client c5 {
     expect resp.status == 429
 } -run
 
+client c6 {
+    txreq -url "/deny" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.3"
+    rxresp
+    expect resp.status == 403
+} -run
+
+client c7 {
+    txreq -url "/report" -hdr "User-Agent: BadBot" -hdr "X-Test-IP: 10.0.0.4"
+    rxresp
+    expect resp.status == 200
+} -run
+
+client c8 {
+    txreq -url "/health" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.2"
+    rxresp
+    expect resp.status == 200
+} -run
+
+client c9 {
+    txreq -url "/private" -hdr "User-Agent: Mozilla" -hdr "X-Test-IP: 10.0.0.5"
+    rxresp
+    expect resp.status == 401
+} -run

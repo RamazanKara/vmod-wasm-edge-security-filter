@@ -1,6 +1,6 @@
 [package]
 name = "vmod-wasm-edge-security-filter"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Production edge security filter for vmod-wasm and Proxy-Wasm hosts"
 license = "BSD-2-Clause"
@@ -23,4 +23,3 @@ lto = true
 strip = "debuginfo"
 panic = "abort"
 codegen-units = 1
-

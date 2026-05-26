@@ -28,7 +28,7 @@ jobs:
           cp dist/edge_security_filter.wasm \
             "dist/vmod-wasm-edge-security-filter-v${version}/edge_security_filter.wasm"
           cp README.md LICENSE CHANGELOG.md "dist/vmod-wasm-edge-security-filter-v${version}/"
-          cp -R config examples "dist/vmod-wasm-edge-security-filter-v${version}/"
+          cp -R config docs examples "dist/vmod-wasm-edge-security-filter-v${version}/"
           tar -C dist -czf "dist/vmod-wasm-edge-security-filter-v${version}.tar.gz" \
             "vmod-wasm-edge-security-filter-v${version}"
           cd dist
@@ -45,4 +45,3 @@ jobs:
             dist/edge_security_filter.wasm \
             "dist/vmod-wasm-edge-security-filter-v${version}.tar.gz" \
             dist/SHA256SUMS
-

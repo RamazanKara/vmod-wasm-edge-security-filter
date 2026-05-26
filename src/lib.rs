@@ -1,13 +1,14 @@
 //! vmod-wasm Edge Security Filter.
 //!
 //! A production-oriented Proxy-Wasm HTTP filter for Varnish/vmod-wasm:
-//! request enrichment, security response headers, bot pattern blocking,
-//! trusted-header geo blocking, bounded shared-data rate limiting, metrics,
-//! and optional external authorization callouts.
+//! request enrichment, security response headers, access policy, bot pattern
+//! blocking, trusted-header geo blocking, bounded shared-data rate limiting,
+//! request body limits, metrics, report-only rollout, and optional external
+//! authorization callouts.
 
 mod config;
 
-use config::{FailureMode, FilterConfig, MissingIdentity};
+use config::{EnforcementMode, FailureMode, FilterConfig, MissingIdentity};
 use proxy_wasm::traits::*;
 use proxy_wasm::types::*;
 use std::rc::Rc;
@@ -15,14 +16,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MODULE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RATE_LIMIT_CAS_RETRIES: usize = 8;
+const REPORT_HEADER: &str = "X-Edge-Security-Report";
 
 #[derive(Clone, Copy)]
 struct MetricIds {
     requests_total: u32,
     allowed_total: u32,
     blocked_total: u32,
+    access_denied_total: u32,
     rate_limited_total: u32,
+    body_denied_total: u32,
     auth_failures_total: u32,
+    report_only_total: u32,
     config_errors_total: u32,
 }
 
@@ -59,8 +64,11 @@ impl RootContext for EdgeSecurityRoot {
             requests_total: define_counter("edge_requests_total"),
             allowed_total: define_counter("edge_allowed_total"),
             blocked_total: define_counter("edge_blocked_total"),
+            access_denied_total: define_counter("edge_access_denied_total"),
             rate_limited_total: define_counter("edge_rate_limited_total"),
+            body_denied_total: define_counter("edge_body_denied_total"),
             auth_failures_total: define_counter("edge_auth_failures_total"),
+            report_only_total: define_counter("edge_report_only_total"),
             config_errors_total: define_counter("edge_config_errors_total"),
         });
 
@@ -105,6 +113,9 @@ impl RootContext for EdgeSecurityRoot {
             config: Rc::clone(&self.config),
             config_error: self.config_error.as_ref().map(Rc::clone),
             metrics: self.metrics,
+            headers_passed: false,
+            body_check_pending: false,
+            allowed_recorded: false,
         }))
     }
 }
@@ -114,6 +125,9 @@ struct EdgeSecurityFilter {
     config: Rc<FilterConfig>,
     config_error: Option<Rc<String>>,
     metrics: Option<MetricIds>,
+    headers_passed: bool,
+    body_check_pending: bool,
+    allowed_recorded: bool,
 }
 
 impl Context for EdgeSecurityFilter {
@@ -130,43 +144,57 @@ impl Context for EdgeSecurityFilter {
                     LogLevel::Info,
                     &format!("edge-security-filter: auth OK body_size={body_size}"),
                 );
+                self.continue_after_auth();
             }
             Some(status) => {
                 increment(self.metrics.map(|m| m.auth_failures_total));
-                self.block(
-                    401,
-                    "auth-denied",
-                    Some("X-Wasm-Auth"),
-                    Some("failed"),
-                    b"Authentication required",
-                );
                 log(
                     LogLevel::Warn,
                     &format!("edge-security-filter: auth denied status={status}"),
                 );
+                if self.report_or_block(
+                    Decision::Block {
+                        status: 401,
+                        reason: "auth-denied",
+                        body: b"Authentication required",
+                    },
+                    None,
+                    Some("X-Wasm-Auth"),
+                    Some("failed"),
+                ) {
+                    return;
+                }
+                self.continue_after_auth();
             }
             None if self.config.auth.failure_mode == FailureMode::Open => {
                 log(
                     LogLevel::Error,
                     "edge-security-filter: auth response missing status, allowing by policy",
                 );
+                self.continue_after_auth();
             }
             None => {
                 increment(self.metrics.map(|m| m.auth_failures_total));
-                self.block(
-                    503,
-                    "auth-malformed",
+                if self.report_or_block(
+                    Decision::Block {
+                        status: 503,
+                        reason: "auth-malformed",
+                        body: b"Authentication service returned a malformed response",
+                    },
                     None,
                     None,
-                    b"Authentication service returned a malformed response",
-                );
+                    None,
+                ) {
+                    return;
+                }
+                self.continue_after_auth();
             }
         }
     }
 }
 
 impl HttpContext for EdgeSecurityFilter {
-    fn on_http_request_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
+    fn on_http_request_headers(&mut self, _num_headers: usize, end_of_stream: bool) -> Action {
         if let Some(err) = self.config_error.as_ref() {
             increment(self.metrics.map(|m| m.config_errors_total));
             log(
@@ -184,35 +212,42 @@ impl HttpContext for EdgeSecurityFilter {
         }
 
         increment(self.metrics.map(|m| m.requests_total));
+        self.body_check_pending = self.config.body.enabled && !end_of_stream;
 
-        if self.is_bot() {
-            self.block(403, "bot-detected", None, None, b"Forbidden");
+        if self.report_or_block(
+            self.access_decision(),
+            self.metrics.map(|m| m.access_denied_total),
+            None,
+            None,
+        ) {
             return Action::Pause;
         }
 
-        match self.geo_decision() {
-            Decision::Allow => {}
-            Decision::Block {
-                status,
-                reason,
-                body,
-            } => {
-                self.block(status, reason, None, None, body);
-                return Action::Pause;
-            }
+        if self.is_bot()
+            && self.report_or_block(
+                Decision::Block {
+                    status: 403,
+                    reason: "bot-detected",
+                    body: b"Forbidden",
+                },
+                None,
+                None,
+                None,
+            )
+        {
+            return Action::Pause;
         }
 
-        match self.rate_limit_decision() {
-            Decision::Allow => {}
-            Decision::Block {
-                status,
-                reason,
-                body,
-            } => {
-                self.block(status, reason, None, None, body);
-                return Action::Pause;
-            }
+        if self.report_or_block(self.geo_decision(), None, None, None) {
+            return Action::Pause;
         }
+
+        if self.report_or_block(self.rate_limit_decision(), None, None, None) {
+            return Action::Pause;
+        }
+
+        self.enrich_request();
+        self.headers_passed = true;
 
         match self.auth_decision() {
             AuthDecision::Allow => {}
@@ -222,23 +257,92 @@ impl HttpContext for EdgeSecurityFilter {
                 reason,
                 body,
             } => {
-                self.block(status, reason, None, None, body);
+                if self.report_or_block(
+                    Decision::Block {
+                        status,
+                        reason,
+                        body,
+                    },
+                    None,
+                    None,
+                    None,
+                ) {
+                    return Action::Pause;
+                }
+            }
+        }
+
+        self.mark_allowed_if_ready();
+        Action::Continue
+    }
+
+    fn on_http_request_body(&mut self, body_size: usize, end_of_stream: bool) -> Action {
+        if self.config.body.enabled
+            && body_size as u64 > u64::from(self.config.body.max_request_bytes)
+        {
+            increment(self.metrics.map(|m| m.body_denied_total));
+            log(
+                LogLevel::Warn,
+                &format!("edge-security-filter: request body too large bytes={body_size}"),
+            );
+            if self.report_or_block(
+                Decision::Block {
+                    status: 413,
+                    reason: "body-too-large",
+                    body: b"Payload Too Large",
+                },
+                None,
+                None,
+                None,
+            ) {
+                self.body_check_pending = false;
                 return Action::Pause;
             }
         }
 
-        self.enrich_request();
-        increment(self.metrics.map(|m| m.allowed_total));
+        if end_of_stream {
+            self.body_check_pending = false;
+            if self.headers_passed {
+                self.mark_allowed_if_ready();
+            }
+        }
+
         Action::Continue
     }
 
     fn on_http_response_headers(&mut self, _num_headers: usize, _end_of_stream: bool) -> Action {
-        if self.config.headers.enabled && self.config.headers.set_security_headers {
-            self.set_http_response_header("X-Content-Type-Options", Some("nosniff"));
-            self.set_http_response_header("X-Frame-Options", Some("DENY"));
-            self.set_http_response_header("Referrer-Policy", Some("no-referrer"));
+        let cfg = self.config.headers.clone();
+        if !cfg.enabled {
+            return Action::Continue;
+        }
+
+        if cfg.remove_server_header {
+            self.set_http_response_header("Server", None);
+        }
+
+        if cfg.set_security_headers {
+            self.set_response_header_if_configured(
+                "X-Content-Type-Options",
+                &cfg.content_type_options,
+            );
+            self.set_response_header_if_configured("X-Frame-Options", &cfg.frame_options);
+            self.set_response_header_if_configured("Referrer-Policy", &cfg.referrer_policy);
+            self.set_response_header_if_configured("Permissions-Policy", &cfg.permissions_policy);
+            self.set_response_header_if_configured(
+                "Strict-Transport-Security",
+                &cfg.strict_transport_security,
+            );
+            self.set_response_header_if_configured(
+                "Content-Security-Policy",
+                &cfg.content_security_policy,
+            );
             self.set_http_response_header("X-Wasm-Edge-Security", Some(MODULE_VERSION));
         }
+
+        for header in &cfg.custom_response_headers {
+            self.set_http_response_header(&header.name, Some(&header.value));
+        }
+
         Action::Continue
     }
 }
@@ -263,8 +367,142 @@ enum AuthDecision {
 }
 
 impl EdgeSecurityFilter {
+    fn access_decision(&self) -> Decision {
+        let cfg = &self.config.access;
+        if !cfg.enabled {
+            return Decision::Allow;
+        }
+
+        if !cfg.blocked_methods.is_empty() || !cfg.allowed_methods.is_empty() {
+            let Some(method) = self.request_method() else {
+                return Decision::Block {
+                    status: 400,
+                    reason: "missing-method",
+                    body: b"Bad Request",
+                };
+            };
+
+            if contains_method(&cfg.blocked_methods, &method) {
+                log(
+                    LogLevel::Warn,
+                    &format!("edge-security-filter: blocked method={method}"),
+                );
+                return Decision::Block {
+                    status: 405,
+                    reason: "method-blocked",
+                    body: b"Method Not Allowed",
+                };
+            }
+
+            if !cfg.allowed_methods.is_empty() && !contains_method(&cfg.allowed_methods, &method) {
+                log(
+                    LogLevel::Warn,
+                    &format!("edge-security-filter: method not allowed method={method}"),
+                );
+                return Decision::Block {
+                    status: 405,
+                    reason: "method-not-allowed",
+                    body: b"Method Not Allowed",
+                };
+            }
+        }
+
+        let path = self.request_path();
+        if path_matches_any(&path, &cfg.blocked_path_prefixes) {
+            log(
+                LogLevel::Warn,
+                &format!("edge-security-filter: blocked path={path}"),
+            );
+            return Decision::Block {
+                status: 403,
+                reason: "path-blocked",
+                body: b"Forbidden",
+            };
+        }
+
+        if !cfg.allowed_path_prefixes.is_empty()
+            && !path_matches_any(&path, &cfg.allowed_path_prefixes)
+        {
+            log(
+                LogLevel::Warn,
+                &format!("edge-security-filter: path not allowed path={path}"),
+            );
+            return Decision::Block {
+                status: 403,
+                reason: "path-not-allowed",
+                body: b"Forbidden",
+            };
+        }
+
+        if !cfg.blocked_ip_cidrs.is_empty() || !cfg.allowed_ip_cidrs.is_empty() {
+            let Some(client_ip) = self
+                .get_http_request_header(&cfg.client_ip_header)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            else {
+                return Decision::Block {
+                    status: 403,
+                    reason: "missing-client-ip",
+                    body: b"Forbidden",
+                };
+            };
+
+            if parse_ipv4(&client_ip).is_none() {
+                return Decision::Block {
+                    status: 403,
+                    reason: "invalid-client-ip",
+                    body: b"Forbidden",
+                };
+            }
+
+            if cfg
+                .blocked_ip_cidrs
+                .iter()
+                .any(|cidr| ipv4_matches_cidr(&client_ip, cidr))
+            {
+                log(
+                    LogLevel::Warn,
+                    &format!(
+                        "edge-security-filter: blocked client_ip_hash={:016x}",
+                        fnv1a64(&client_ip)
+                    ),
+                );
+                return Decision::Block {
+                    status: 403,
+                    reason: "client-ip-blocked",
+                    body: b"Forbidden",
+                };
+            }
+
+            if !cfg.allowed_ip_cidrs.is_empty()
+                && !cfg
+                    .allowed_ip_cidrs
+                    .iter()
+                    .any(|cidr| ipv4_matches_cidr(&client_ip, cidr))
+            {
+                log(
+                    LogLevel::Warn,
+                    &format!(
+                        "edge-security-filter: client ip not allowed hash={:016x}",
+                        fnv1a64(&client_ip)
+                    ),
+                );
+                return Decision::Block {
+                    status: 403,
+                    reason: "client-ip-not-allowed",
+                    body: b"Forbidden",
+                };
+            }
+        }
+
+        Decision::Allow
+    }
+
     fn is_bot(&self) -> bool {
         if !self.config.bot.enabled || self.config.bot.patterns.is_empty() {
+            return false;
+        }
+        if path_matches_any(&self.request_path(), &self.config.bot.exempt_path_prefixes) {
             return false;
         }
 
@@ -346,7 +584,7 @@ impl EdgeSecurityFilter {
 
     fn rate_limit_decision(&self) -> Decision {
         let cfg = &self.config.rate_limit;
-        if !cfg.enabled {
+        if !cfg.enabled || path_matches_any(&self.request_path(), &cfg.exempt_path_prefixes) {
             return Decision::Allow;
         }
 
@@ -392,8 +630,8 @@ impl EdgeSecurityFilter {
     }
 
     fn auth_decision(&mut self) -> AuthDecision {
-        let cfg = &self.config.auth;
-        if !cfg.enabled {
+        let cfg = self.config.auth.clone();
+        if !cfg.enabled || path_matches_any(&self.request_path(), &cfg.exempt_path_prefixes) {
             return AuthDecision::Allow;
         }
 
@@ -402,8 +640,11 @@ impl EdgeSecurityFilter {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
 
+        let auth_required =
+            cfg.required || path_matches_any(&self.request_path(), &cfg.required_path_prefixes);
+
         let Some(token) = token else {
-            if cfg.required {
+            if auth_required {
                 increment(self.metrics.map(|m| m.auth_failures_total));
                 return AuthDecision::Block {
                     status: 401,
@@ -456,7 +697,62 @@ impl EdgeSecurityFilter {
 
         let now = now_nanos();
         let request_id = format!("{:x}-{:x}", now, self.context_id);
-        self.set_http_request_header(&self.config.headers.request_id_header, Some(&request_id));
+        let header = self.config.headers.request_id_header.clone();
+        self.set_http_request_header(&header, Some(&request_id));
+    }
+
+    fn continue_after_auth(&mut self) {
+        self.mark_allowed_if_ready();
+        self.resume_http_request();
+    }
+
+    fn mark_allowed_if_ready(&mut self) {
+        if self.body_check_pending || self.allowed_recorded {
+            return;
+        }
+        self.allowed_recorded = true;
+        increment(self.metrics.map(|m| m.allowed_total));
+    }
+
+    fn report_or_block(
+        &mut self,
+        decision: Decision,
+        category_metric: Option<u32>,
+        extra_name: Option<&'static str>,
+        extra_value: Option<&'static str>,
+    ) -> bool {
+        let Decision::Block {
+            status,
+            reason,
+            body,
+        } = decision
+        else {
+            return false;
+        };
+
+        increment(category_metric);
+
+        if self.config.mode == EnforcementMode::ReportOnly {
+            self.report_only(reason);
+            return false;
+        }
+
+        self.block(status, reason, extra_name, extra_value, body);
+        true
+    }
+
+    fn report_only(&mut self, reason: &'static str) {
+        increment(self.metrics.map(|m| m.report_only_total));
+
+        let value = match self.get_http_request_header(REPORT_HEADER) {
+            Some(existing) if !existing.is_empty() => format!("{existing},{reason}"),
+            _ => reason.to_string(),
+        };
+        self.set_http_request_header(REPORT_HEADER, Some(&value));
+        log(
+            LogLevel::Warn,
+            &format!("edge-security-filter: report-only would block reason={reason}"),
+        );
     }
 
     fn block(
@@ -475,6 +771,25 @@ impl EdgeSecurityFilter {
         }
 
         self.send_http_response(status, headers, Some(body));
+    }
+
+    fn request_path(&self) -> String {
+        self.get_property(vec!["request", "path"])
+            .and_then(property_string)
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| "/".into())
+    }
+
+    fn request_method(&self) -> Option<String> {
+        self.get_property(vec!["request", "method"])
+            .and_then(property_string)
+            .filter(|method| !method.is_empty())
+    }
+
+    fn set_response_header_if_configured(&self, name: &str, value: &str) {
+        if !value.is_empty() {
+            self.set_http_response_header(name, Some(value));
+        }
     }
 }
 
@@ -520,6 +835,62 @@ fn increment_rate_counter(client_identity: &str, cfg: &config::RateLimitConfig) 
     }
 
     RateOutcome::Error
+}
+
+fn contains_method(methods: &[String], method: &str) -> bool {
+    methods
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(method))
+}
+
+fn path_matches_any(path: &str, prefixes: &[String]) -> bool {
+    prefixes.iter().any(|prefix| path.starts_with(prefix))
+}
+
+fn ipv4_matches_cidr(ip: &str, cidr: &str) -> bool {
+    let Some(ip) = parse_ipv4(ip) else {
+        return false;
+    };
+    let Some((network, prefix)) = parse_cidr(cidr) else {
+        return false;
+    };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    (ip & mask) == (network & mask)
+}
+
+fn property_string(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok()
+}
+
+fn parse_cidr(value: &str) -> Option<(u32, u8)> {
+    let (ip, prefix) = match value.split_once('/') {
+        Some((ip, prefix)) => (ip, prefix.parse::<u8>().ok()?),
+        None => (value, 32),
+    };
+    if prefix > 32 {
+        return None;
+    }
+    Some((parse_ipv4(ip)?, prefix))
+}
+
+fn parse_ipv4(value: &str) -> Option<u32> {
+    let mut out = 0u32;
+    let mut parts = value.split('.');
+    for _ in 0..4 {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out = (out << 8) | u32::from(part.parse::<u8>().ok()?);
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(out)
 }
 
 fn encode_rate_value(bucket: u64, count: u32) -> [u8; 12] {
@@ -597,5 +968,21 @@ mod tests {
     #[test]
     fn fnv_hash_is_stable() {
         assert_eq!(fnv1a64("203.0.113.10"), 0xc10f34108fade846);
+    }
+
+    #[test]
+    fn cidr_matching_handles_prefixes() {
+        assert!(ipv4_matches_cidr("203.0.113.10", "203.0.113.0/24"));
+        assert!(ipv4_matches_cidr("203.0.113.10", "0.0.0.0/0"));
+        assert!(ipv4_matches_cidr("203.0.113.10", "203.0.113.10"));
+        assert!(!ipv4_matches_cidr("203.0.113.10", "203.0.114.0/24"));
+    }
+
+    #[test]
+    fn path_prefix_matching_is_simple_and_predictable() {
+        let prefixes = vec!["/api".to_string(), "/admin/".to_string()];
+        assert!(path_matches_any("/api/v1", &prefixes));
+        assert!(path_matches_any("/admin/users", &prefixes));
+        assert!(!path_matches_any("/assets/app.js", &prefixes));
     }
 }
